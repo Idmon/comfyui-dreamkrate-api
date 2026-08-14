@@ -1,0 +1,17 @@
+[project]
+name = "comfyui-dreamkrate-api"
+description = "DreamKrate API-focused ComfyUI nodes for loading images, videos, audio, latents, LoRAs, and reference chains from local files or URLs."
+version = "0.1.0"
+license = {file = "LICENSE"}
+dependencies = [
+  "requests",
+  "safetensors",
+  "opencv-python",
+  "av>=16.0.0",
+  "tqdm",
+]
+
+[tool.comfy]
+PublisherId = "dreamkrate"
+DisplayName = "comfyui-dreamkrate-api"
+Icon = ""
