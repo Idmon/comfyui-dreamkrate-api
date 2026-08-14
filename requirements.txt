@@ -1,5 +1,5 @@
 requests
 safetensors
 opencv-python
-av>=16.0.0
+av
 tqdm
