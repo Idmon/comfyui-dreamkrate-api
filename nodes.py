@@ -788,7 +788,6 @@ class DreamKratePowerLoraLoader:
         return {
             "required": {
                 "model": ("MODEL",),
-                "clip": ("CLIP",),
                 "loras": (
                     "STRING",
                     {
@@ -800,7 +799,10 @@ class DreamKratePowerLoraLoader:
                 ),
                 "downloader": (DOWNLOADER_CHOICES, {"default": "auto"}),
                 "force_refresh": ("BOOLEAN", {"default": False}),
-            }
+            },
+            "optional": {
+                "clip": ("CLIP",),
+            },
         }
 
     CATEGORY = f"{CATEGORY}/loaders"
@@ -850,7 +852,7 @@ class DreamKratePowerLoraLoader:
         self.loaded_lora = (path, lora, metadata)
         return lora, metadata
 
-    def load_loras(self, model, clip, loras, downloader="auto", force_refresh=False, **kwargs):
+    def load_loras(self, model, clip=None, loras="[]", downloader="auto", force_refresh=False, **kwargs):
         entries = self._parse_loras(loras, kwargs)
         for entry in entries:
             if not _as_bool(entry.get("on", True)):
