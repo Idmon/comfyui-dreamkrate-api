@@ -10,6 +10,7 @@ DreamKrate API node pack for ComfyUI.
 - Load Latent (Local or URL)
 - Load Video (Local or URL)
 - Load Audio (Local or URL)
+- Resize Settings
 - Power LoRA Loader (Local or URL)
 - Reference Chain Conditioning
 - Reference Chain Conditioning (Base64)
@@ -27,6 +28,8 @@ The loader nodes use a consistent source pattern:
 - `force_refresh`: redownloads remote files instead of reusing the cache
 
 Remote files are cached under `ComfyUI/input/dreamkrate_api/`.
+
+Image and video loaders can resize by short edge, total pixel count, or megapixel limit. Short-edge resizing supports downscale-only, upscale-only, and bidirectional modes. Connect Resize Settings to choose interpolation, fitting/padding, padding color, dimension divisibility, and resize device.
 
 ## Power LoRA JSON contract
 

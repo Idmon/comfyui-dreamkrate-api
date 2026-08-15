@@ -18,6 +18,7 @@ import numpy as np
 import requests
 import safetensors.torch
 import torch
+import torch.nn.functional as F
 from PIL import Image, ImageOps, ImageSequence
 from PIL.PngImagePlugin import PngInfo
 from safetensors import safe_open
@@ -51,6 +52,11 @@ except Exception:
 CATEGORY = "DreamKrate API"
 DOWNLOADER_CHOICES = ["auto", "aria2", "azcopy", "python"]
 SOURCE_CHOICES = ["local", "url"]
+RESIZE_MODE_CHOICES = ["Resize", "Total pixels", "Megapixel"]
+RESIZE_DIRECTION_CHOICES = ["Downscale only", "Upscale only", "Both"]
+UPSCALE_METHOD_CHOICES = ["lanczos", "nearest-exact", "bilinear", "area", "bicubic"]
+PAD_METHOD_CHOICES = ["pad", "pad_edge", "pad_edge_pixel", "crop", "pillarbox_blur", "total_pixels"]
+RESIZE_DEVICE_CHOICES = ["cpu", "gpu"]
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff", ".tif", ".avif"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}
 AUDIO_EXTENSIONS = {".mp3", ".wav"}
@@ -272,16 +278,252 @@ def _intermediate_dtype_device() -> tuple[torch.dtype, torch.device | str]:
         return torch.float32, "cpu"
 
 
-def _short_edge_dimensions(width: int, height: int, short_edge: int) -> tuple[int, int]:
+def _snap_dimension(value: int, divisible_by: int) -> int:
+    if divisible_by <= 1:
+        return max(1, value)
+    return max(divisible_by, math.floor(value / divisible_by + 0.5) * divisible_by)
+
+
+def _resize_target_dimensions(
+    width: int,
+    height: int,
+    resize_mode: str,
+    short_edge: int,
+    resize_direction: str,
+    total_pixels: int,
+    megapixels: float,
+    divisible_by: int,
+) -> tuple[int, int]:
     if width <= 0 or height <= 0:
         raise ValueError("Media dimensions could not be read")
-    scale = short_edge / min(width, height)
-    return max(1, round(width * scale)), max(1, round(height * scale))
+
+    if resize_mode == "Resize":
+        target_short_edge = _snap_dimension(short_edge, divisible_by)
+        source_short_edge = min(width, height)
+        if resize_direction == "Downscale only" and target_short_edge >= source_short_edge:
+            return width, height
+        elif resize_direction == "Upscale only" and target_short_edge <= source_short_edge:
+            return width, height
+        else:
+            scale = target_short_edge / source_short_edge
+            new_width, new_height = round(width * scale), round(height * scale)
+    elif resize_mode == "Total pixels":
+        scale = math.sqrt(total_pixels / (width * height))
+        new_width, new_height = round(width * scale), round(height * scale)
+    elif resize_mode == "Megapixel":
+        max_pixels = megapixels * 1_000_000
+        if width * height <= max_pixels:
+            return width, height
+        scale = math.sqrt(max_pixels / (width * height))
+        scaled_width = width * scale
+        scaled_height = height * scale
+        if divisible_by > 1:
+            return (
+                max(divisible_by, math.floor(scaled_width / divisible_by) * divisible_by),
+                max(divisible_by, math.floor(scaled_height / divisible_by) * divisible_by),
+            )
+        return max(1, math.floor(scaled_width)), max(1, math.floor(scaled_height))
+    else:
+        raise ValueError(f"Unknown resize mode: {resize_mode}")
+
+    return _snap_dimension(new_width, divisible_by), _snap_dimension(new_height, divisible_by)
 
 
-def _pil_to_tensor_mask_icc(
-    img: Image.Image, resize: bool = False, short_edge: int = 720
-) -> tuple[torch.Tensor, torch.Tensor, bytes | None]:
+def _parse_pad_color(value: str) -> tuple[float, float, float]:
+    color = value.strip()
+    hex_value = color[1:] if color.startswith("#") else color
+    if len(hex_value) in {3, 6} and all(char in "0123456789abcdefABCDEF" for char in hex_value):
+        if len(hex_value) == 3:
+            hex_value = "".join(char * 2 for char in hex_value)
+        return tuple(int(hex_value[index:index + 2], 16) / 255.0 for index in (0, 2, 4))
+
+    try:
+        channels = [float(channel.strip()) for channel in color.split(",")]
+    except ValueError as exc:
+        raise ValueError("pad_color must be a hex color or three comma-separated RGB values") from exc
+    if len(channels) != 3:
+        raise ValueError("pad_color must contain exactly three RGB channels")
+    if all(0 <= channel <= 1 for channel in channels):
+        return tuple(channels)
+    if not all(0 <= channel <= 255 for channel in channels):
+        raise ValueError("pad_color RGB channels must be between 0 and 255")
+    return tuple(channel / 255.0 for channel in channels)
+
+
+def _resize_settings(settings: dict[str, Any] | None) -> dict[str, Any]:
+    if settings is None:
+        return {
+            "upscale_method": "lanczos",
+            "pad_method": "pad",
+            "pad_color": (0.0, 0.0, 0.0),
+            "divisible_by": 0,
+            "device": "cpu",
+        }
+    return settings
+
+
+def _resize_compute_device(device: str, upscale_method: str) -> torch.device:
+    if device == "cpu":
+        return torch.device("cpu")
+    if upscale_method == "lanczos":
+        raise ValueError("Lanczos resizing is CPU-only; choose another method or set device to cpu")
+    if model_management is None:
+        raise RuntimeError("ComfyUI model management is required for GPU resizing")
+    return model_management.get_torch_device()
+
+
+def _upscale_image(image: torch.Tensor, width: int, height: int, method: str) -> torch.Tensor:
+    if image.shape[2] == width and image.shape[1] == height:
+        return image
+    return comfy.utils.common_upscale(image.movedim(-1, 1), width, height, method, "disabled").movedim(1, -1)
+
+
+def _upscale_mask(mask: torch.Tensor, width: int, height: int, method: str) -> torch.Tensor:
+    if mask.shape[2] == width and mask.shape[1] == height:
+        return mask
+    if method == "lanczos":
+        return comfy.utils.common_upscale(
+            mask.unsqueeze(1).repeat(1, 3, 1, 1), width, height, method, "disabled"
+        )[:, 0]
+    return comfy.utils.common_upscale(mask.unsqueeze(1), width, height, method, "disabled").squeeze(1)
+
+
+def _gaussian_blur(image: torch.Tensor, sigma: float) -> torch.Tensor:
+    radius = max(1, int(3 * sigma))
+    positions = torch.arange(-radius, radius + 1, device=image.device, dtype=image.dtype)
+    kernel = torch.exp(-(positions * positions) / (2 * sigma * sigma))
+    kernel /= kernel.sum()
+    channels = image.shape[1]
+    horizontal = kernel.view(1, 1, 1, -1).repeat(channels, 1, 1, 1)
+    vertical = kernel.view(1, 1, -1, 1).repeat(channels, 1, 1, 1)
+    image = F.pad(image, (radius, radius, 0, 0), mode="replicate")
+    image = F.conv2d(image, horizontal, groups=channels)
+    image = F.pad(image, (0, 0, radius, radius), mode="replicate")
+    return F.conv2d(image, vertical, groups=channels)
+
+
+def _pad_image(
+    image: torch.Tensor,
+    source: torch.Tensor,
+    target_width: int,
+    target_height: int,
+    left: int,
+    right: int,
+    top: int,
+    bottom: int,
+    pad_method: str,
+    pad_color: tuple[float, float, float],
+) -> torch.Tensor:
+    batch, height, width, channels = image.shape
+    if pad_method == "pad_edge_pixel":
+        return F.pad(image.movedim(-1, 1), (left, right, top, bottom), mode="replicate").movedim(1, -1)
+
+    if pad_method == "pillarbox_blur":
+        source_width, source_height = source.shape[2], source.shape[1]
+        scale = max(target_width / source_width, target_height / source_height)
+        background_width = max(target_width, round(source_width * scale))
+        background_height = max(target_height, round(source_height * scale))
+        background = _upscale_image(source, background_width, background_height, "bilinear")
+        x = (background_width - target_width) // 2
+        y = (background_height - target_height) // 2
+        background = background[:, y:y + target_height, x:x + target_width]
+        background = _gaussian_blur(background.movedim(-1, 1), max(1.0, 0.006 * min(target_width, target_height)))
+        background = torch.clamp(background.movedim(1, -1) * 0.35, 0.0, 1.0)
+        background[:, top:top + height, left:left + width] = image
+        return background
+
+    output = torch.empty(
+        (batch, target_height, target_width, channels), dtype=image.dtype, device=image.device
+    )
+    if pad_method == "pad_edge":
+        top_color = image[:, 0].mean(dim=1)
+        bottom_color = image[:, -1].mean(dim=1)
+        left_color = image[:, :, 0].mean(dim=1)
+        right_color = image[:, :, -1].mean(dim=1)
+        output[:] = image.mean(dim=(1, 2), keepdim=True)
+        if top:
+            output[:, :top] = top_color[:, None, None]
+        if bottom:
+            output[:, target_height - bottom:] = bottom_color[:, None, None]
+        if left:
+            output[:, top:top + height, :left] = left_color[:, None, None]
+        if right:
+            output[:, top:top + height, target_width - right:] = right_color[:, None, None]
+    else:
+        color = torch.tensor(pad_color, dtype=image.dtype, device=image.device)
+        output[:] = color[:channels]
+    output[:, top:top + height, left:left + width] = image
+    return output
+
+
+def _resize_media_tensor(
+    image: torch.Tensor,
+    mask: torch.Tensor | None,
+    target_width: int,
+    target_height: int,
+    settings: dict[str, Any],
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    original_device = image.device
+    source_height, source_width = image.shape[1], image.shape[2]
+    method = settings["upscale_method"]
+    pad_method = settings["pad_method"]
+    divisible_by = settings["divisible_by"]
+    compute_device = _resize_compute_device(settings["device"], method)
+    image = image.to(compute_device)
+
+    placeholder_mask = mask is not None and mask.shape[-2:] == (64, 64) and (source_height, source_width) != (64, 64)
+    working_mask = None if placeholder_mask or mask is None else mask.to(compute_device)
+
+    if divisible_by <= 1 or pad_method == "total_pixels":
+        output = _upscale_image(image, target_width, target_height, method)
+        output_mask = None if working_mask is None else _upscale_mask(working_mask, target_width, target_height, method)
+    elif pad_method == "crop":
+        scale = max(target_width / source_width, target_height / source_height)
+        resized_width = max(target_width, round(source_width * scale))
+        resized_height = max(target_height, round(source_height * scale))
+        output = _upscale_image(image, resized_width, resized_height, method)
+        x = (resized_width - target_width) // 2
+        y = (resized_height - target_height) // 2
+        output = output[:, y:y + target_height, x:x + target_width]
+        if working_mask is None:
+            output_mask = None
+        else:
+            output_mask = _upscale_mask(working_mask, resized_width, resized_height, method)
+            output_mask = output_mask[:, y:y + target_height, x:x + target_width]
+    else:
+        scale = min(target_width / source_width, target_height / source_height)
+        resized_width = max(1, min(target_width, round(source_width * scale)))
+        resized_height = max(1, min(target_height, round(source_height * scale)))
+        resized = _upscale_image(image, resized_width, resized_height, method)
+        left = (target_width - resized_width) // 2
+        right = target_width - resized_width - left
+        top = (target_height - resized_height) // 2
+        bottom = target_height - resized_height - top
+        if left or right or top or bottom:
+            output = _pad_image(
+                resized, image, target_width, target_height, left, right, top, bottom,
+                pad_method, settings["pad_color"]
+            )
+        else:
+            output = resized
+        if working_mask is None:
+            if left or right or top or bottom:
+                content_mask = torch.zeros(
+                    (image.shape[0], resized_height, resized_width), dtype=image.dtype, device=compute_device
+                )
+                output_mask = F.pad(content_mask, (left, right, top, bottom), value=1.0)
+            else:
+                output_mask = None
+        else:
+            content_mask = _upscale_mask(working_mask, resized_width, resized_height, method)
+            output_mask = F.pad(content_mask, (left, right, top, bottom), mode="replicate")
+
+    if output_mask is None and placeholder_mask:
+        output_mask = mask
+    return output.to(original_device), None if output_mask is None else output_mask.to(original_device)
+
+
+def _pil_to_tensor_mask_icc(img: Image.Image) -> tuple[torch.Tensor, torch.Tensor, bytes | None]:
     dtype, device = _intermediate_dtype_device()
     icc_profile = img.info.get("icc_profile", None)
     output_images = []
@@ -294,12 +536,6 @@ def _pil_to_tensor_mask_icc(
         frame = node_helpers.pillow(ImageOps.exif_transpose, frame)
         if frame.mode == "I":
             frame = frame.point(lambda value: value * (1 / 255))
-        if resize:
-            target_size = _short_edge_dimensions(*frame.size, short_edge)
-            if frame.size != target_size:
-                frame = node_helpers.pillow(
-                    lambda image: image.resize(target_size, Image.Resampling.LANCZOS), frame
-                )
         image = frame.convert("RGB")
 
         if not output_images:
@@ -343,6 +579,49 @@ def _validate_local_input(source: str, local_value: str, url: str, label: str) -
     return True
 
 
+class DreamKrateResizeSettings:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "upscale_method": (UPSCALE_METHOD_CHOICES, {"default": "lanczos"}),
+                "pad_method": (PAD_METHOD_CHOICES, {"default": "pad"}),
+                "pad_color": (
+                    "STRING",
+                    {
+                        "default": "0, 0, 0",
+                        "multiline": False,
+                        "tooltip": "Hex (#RRGGBB or #RGB) or comma-separated RGB values.",
+                    },
+                ),
+                "divisible_by": ("INT", {"default": 32, "min": 0, "max": 512, "step": 1}),
+                "device": (RESIZE_DEVICE_CHOICES, {"default": "cpu"}),
+            }
+        }
+
+    CATEGORY = f"{CATEGORY}/settings"
+    RETURN_TYPES = ("DREAMKRATE_RESIZE_SETTINGS",)
+    RETURN_NAMES = ("settings",)
+    FUNCTION = "build"
+
+    def build(self, upscale_method, pad_method, pad_color, divisible_by, device):
+        return ({
+            "upscale_method": upscale_method,
+            "pad_method": pad_method,
+            "pad_color": _parse_pad_color(pad_color),
+            "divisible_by": divisible_by,
+            "device": device,
+        },)
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, pad_color, **kwargs):
+        try:
+            _parse_pad_color(pad_color)
+        except ValueError as exc:
+            return str(exc)
+        return True
+
+
 class DreamKrateLoadImageICC:
     @classmethod
     def INPUT_TYPES(cls):
@@ -352,10 +631,17 @@ class DreamKrateLoadImageICC:
                 "local_image": (_input_files(IMAGE_EXTENSIONS, ["image"]), {"image_upload": True}),
                 "url": ("STRING", {"default": "", "multiline": False}),
                 "resize": ("BOOLEAN", {"default": False}),
+                "resize_mode": (RESIZE_MODE_CHOICES, {"default": "Resize"}),
                 "short_edge": ("INT", {"default": 720, "min": 1, "max": 16384, "step": 1}),
+                "resize_direction": (RESIZE_DIRECTION_CHOICES, {"default": "Downscale only"}),
+                "total_pixels": ("INT", {"default": 1000000, "min": 1, "max": 1000000000, "step": 1}),
+                "megapixels": ("FLOAT", {"default": 1.0, "min": 0.001, "max": 1000.0, "step": 0.001}),
                 "downloader": (DOWNLOADER_CHOICES, {"default": "auto"}),
                 "force_refresh": ("BOOLEAN", {"default": False}),
-            }
+            },
+            "optional": {
+                "advanced_settings": ("DREAMKRATE_RESIZE_SETTINGS",),
+            },
         }
 
     CATEGORY = f"{CATEGORY}/loaders"
@@ -363,19 +649,39 @@ class DreamKrateLoadImageICC:
     RETURN_NAMES = ("image", "mask", "icc_profile")
     FUNCTION = "load_image"
 
-    def load_image(self, source, local_image, url, resize=False, short_edge=720, downloader="auto", force_refresh=False):
+    def load_image(
+        self,
+        source,
+        local_image,
+        url,
+        resize=False,
+        resize_mode="Resize",
+        short_edge=720,
+        resize_direction="Downscale only",
+        total_pixels=1000000,
+        megapixels=1.0,
+        downloader="auto",
+        force_refresh=False,
+        advanced_settings=None,
+    ):
         image_path = _resolve_input_path(
             source, local_image, url, "images", ".png", IMAGE_EXTENSIONS, downloader, force_refresh
         )
         img = node_helpers.pillow(Image.open, image_path)
-        return _pil_to_tensor_mask_icc(img, resize, short_edge)
+        image, mask, icc_profile = _pil_to_tensor_mask_icc(img)
+        if resize:
+            settings = _resize_settings(advanced_settings)
+            target_width, target_height = _resize_target_dimensions(
+                image.shape[2], image.shape[1], resize_mode, short_edge, resize_direction,
+                total_pixels, megapixels, settings["divisible_by"]
+            )
+            image, mask = _resize_media_tensor(image, mask, target_width, target_height, settings)
+        return image, mask, icc_profile
 
     @classmethod
-    def IS_CHANGED(
-        cls, source, local_image, url, resize=False, short_edge=720, downloader="auto", force_refresh=False
-    ):
+    def IS_CHANGED(cls, source, local_image, url, **kwargs):
         if source == "url":
-            return str(time.time()) if force_refresh else hashlib.sha256(url.encode("utf-8")).hexdigest()
+            return str(time.time()) if kwargs.get("force_refresh") else hashlib.sha256(url.encode("utf-8")).hexdigest()
         image_path = folder_paths.get_annotated_filepath(local_image)
         return _file_sha256(image_path) if os.path.exists(image_path) else ""
 
@@ -553,13 +859,20 @@ class DreamKrateLoadVideo:
                 "url": ("STRING", {"default": "", "multiline": False}),
                 "force_fps": ("INT", {"default": 0, "min": 0, "max": 240, "step": 1}),
                 "resize": ("BOOLEAN", {"default": False}),
+                "resize_mode": (RESIZE_MODE_CHOICES, {"default": "Resize"}),
                 "short_edge": ("INT", {"default": 720, "min": 1, "max": 16384, "step": 1}),
+                "resize_direction": (RESIZE_DIRECTION_CHOICES, {"default": "Downscale only"}),
+                "total_pixels": ("INT", {"default": 1000000, "min": 1, "max": 1000000000, "step": 1}),
+                "megapixels": ("FLOAT", {"default": 1.0, "min": 0.001, "max": 1000.0, "step": 0.001}),
                 "frame_load_cap": ("INT", {"default": 0, "min": 0, "max": 1000000, "step": 1}),
                 "skip_first_frames": ("INT", {"default": 0, "min": 0, "max": 1000000, "step": 1}),
                 "select_every_nth": ("INT", {"default": 1, "min": 1, "max": 1000000, "step": 1}),
                 "downloader": (DOWNLOADER_CHOICES, {"default": "auto"}),
                 "force_refresh": ("BOOLEAN", {"default": False}),
-            }
+            },
+            "optional": {
+                "advanced_settings": ("DREAMKRATE_RESIZE_SETTINGS",),
+            },
         }
 
     CATEGORY = f"{CATEGORY}/loaders"
@@ -574,12 +887,17 @@ class DreamKrateLoadVideo:
         url,
         force_fps,
         resize,
+        resize_mode,
         short_edge,
+        resize_direction,
+        total_pixels,
+        megapixels,
         frame_load_cap,
         skip_first_frames,
         select_every_nth,
         downloader="auto",
         force_refresh=False,
+        advanced_settings=None,
     ):
         if cv2 is None:
             raise RuntimeError("opencv-python is required to load video files")
@@ -599,7 +917,14 @@ class DreamKrateLoadVideo:
             cap.release()
             raise ValueError("Video dimensions could not be read")
         duration = total_frames / fps if fps else 0
-        new_width, new_height = _short_edge_dimensions(width, height, short_edge) if resize else (width, height)
+        settings = _resize_settings(advanced_settings)
+        if resize:
+            new_width, new_height = _resize_target_dimensions(
+                width, height, resize_mode, short_edge, resize_direction,
+                total_pixels, megapixels, settings["divisible_by"]
+            )
+        else:
+            new_width, new_height = width, height
 
         auto_stride = 1
         if fps and force_fps > 0 and fps > force_fps:
@@ -622,11 +947,13 @@ class DreamKrateLoadVideo:
             if (source_index - skip_first_frames) % stride != 0:
                 continue
 
-            if resize and (new_width != width or new_height != height):
-                interpolation = cv2.INTER_AREA if short_edge < min(width, height) else cv2.INTER_CUBIC
-                frame = cv2.resize(frame, (new_width, new_height), interpolation=interpolation)
             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            frames.append(torch.from_numpy(frame).float() / 255.0)
+            frame_tensor = torch.from_numpy(frame).float().unsqueeze(0) / 255.0
+            if resize:
+                frame_tensor, _ = _resize_media_tensor(
+                    frame_tensor, None, new_width, new_height, settings
+                )
+            frames.append(frame_tensor[0])
             loaded_count += 1
 
             if frame_load_cap > 0 and loaded_count >= frame_load_cap:
@@ -889,6 +1216,7 @@ class DreamKratePowerLoraLoader:
 
 
 NODE_CLASS_MAPPINGS = {
+    "DreamKrateResizeSettings": DreamKrateResizeSettings,
     "DreamKrateLoadImageICC": DreamKrateLoadImageICC,
     "DreamKrateSaveImageICC": DreamKrateSaveImageICC,
     "DreamKratePreviewImageICC": DreamKratePreviewImageICC,
@@ -901,6 +1229,7 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "DreamKrateResizeSettings": "Resize Settings",
     "DreamKrateLoadImageICC": "Load Image (ICC, Local or URL)",
     "DreamKrateSaveImageICC": "Save Image (ICC)",
     "DreamKratePreviewImageICC": "Preview Image (ICC)",

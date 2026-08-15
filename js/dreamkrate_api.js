@@ -195,7 +195,13 @@ function updateResizeVisibility(node) {
     if (!resizeWidget) {
         return;
     }
-    setWidgetVisible(node, findWidgetByName(node, "short_edge"), Boolean(resizeWidget.value));
+    const resizeEnabled = Boolean(resizeWidget.value);
+    const resizeMode = findWidgetByName(node, "resize_mode")?.value || "Resize";
+    setWidgetVisible(node, findWidgetByName(node, "resize_mode"), resizeEnabled);
+    setWidgetVisible(node, findWidgetByName(node, "short_edge"), resizeEnabled && resizeMode === "Resize");
+    setWidgetVisible(node, findWidgetByName(node, "resize_direction"), resizeEnabled && resizeMode === "Resize");
+    setWidgetVisible(node, findWidgetByName(node, "total_pixels"), resizeEnabled && resizeMode === "Total pixels");
+    setWidgetVisible(node, findWidgetByName(node, "megapixels"), resizeEnabled && resizeMode === "Megapixel");
     refreshNodeSize(node);
 }
 
@@ -204,6 +210,7 @@ function installResizeVisibilityUi(nodeType) {
     nodeType.prototype.onNodeCreated = function () {
         const result = onNodeCreated?.apply(this, arguments);
         const resizeWidget = findWidgetByName(this, "resize");
+        const resizeModeWidget = findWidgetByName(this, "resize_mode");
         if (resizeWidget && !resizeWidget.__dreamkrateResizeCallbackWrapped) {
             const originalCallback = resizeWidget.callback;
             resizeWidget.callback = (...args) => {
@@ -212,6 +219,15 @@ function installResizeVisibilityUi(nodeType) {
                 return callbackResult;
             };
             resizeWidget.__dreamkrateResizeCallbackWrapped = true;
+        }
+        if (resizeModeWidget && !resizeModeWidget.__dreamkrateResizeModeCallbackWrapped) {
+            const originalCallback = resizeModeWidget.callback;
+            resizeModeWidget.callback = (...args) => {
+                const callbackResult = originalCallback?.apply(resizeModeWidget, args);
+                updateResizeVisibility(this);
+                return callbackResult;
+            };
+            resizeModeWidget.__dreamkrateResizeModeCallbackWrapped = true;
         }
         updateResizeVisibility(this);
         return result;
