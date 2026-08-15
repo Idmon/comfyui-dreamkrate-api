@@ -272,7 +272,16 @@ def _intermediate_dtype_device() -> tuple[torch.dtype, torch.device | str]:
         return torch.float32, "cpu"
 
 
-def _pil_to_tensor_mask_icc(img: Image.Image) -> tuple[torch.Tensor, torch.Tensor, bytes | None]:
+def _short_edge_dimensions(width: int, height: int, short_edge: int) -> tuple[int, int]:
+    if width <= 0 or height <= 0:
+        raise ValueError("Media dimensions could not be read")
+    scale = short_edge / min(width, height)
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
+def _pil_to_tensor_mask_icc(
+    img: Image.Image, resize: bool = False, short_edge: int = 720
+) -> tuple[torch.Tensor, torch.Tensor, bytes | None]:
     dtype, device = _intermediate_dtype_device()
     icc_profile = img.info.get("icc_profile", None)
     output_images = []
@@ -285,6 +294,12 @@ def _pil_to_tensor_mask_icc(img: Image.Image) -> tuple[torch.Tensor, torch.Tenso
         frame = node_helpers.pillow(ImageOps.exif_transpose, frame)
         if frame.mode == "I":
             frame = frame.point(lambda value: value * (1 / 255))
+        if resize:
+            target_size = _short_edge_dimensions(*frame.size, short_edge)
+            if frame.size != target_size:
+                frame = node_helpers.pillow(
+                    lambda image: image.resize(target_size, Image.Resampling.LANCZOS), frame
+                )
         image = frame.convert("RGB")
 
         if not output_images:
@@ -336,6 +351,8 @@ class DreamKrateLoadImageICC:
                 "source": (SOURCE_CHOICES, {"default": "local"}),
                 "local_image": (_input_files(IMAGE_EXTENSIONS, ["image"]), {"image_upload": True}),
                 "url": ("STRING", {"default": "", "multiline": False}),
+                "resize": ("BOOLEAN", {"default": False}),
+                "short_edge": ("INT", {"default": 720, "min": 1, "max": 16384, "step": 1}),
                 "downloader": (DOWNLOADER_CHOICES, {"default": "auto"}),
                 "force_refresh": ("BOOLEAN", {"default": False}),
             }
@@ -346,15 +363,17 @@ class DreamKrateLoadImageICC:
     RETURN_NAMES = ("image", "mask", "icc_profile")
     FUNCTION = "load_image"
 
-    def load_image(self, source, local_image, url, downloader="auto", force_refresh=False):
+    def load_image(self, source, local_image, url, resize=False, short_edge=720, downloader="auto", force_refresh=False):
         image_path = _resolve_input_path(
             source, local_image, url, "images", ".png", IMAGE_EXTENSIONS, downloader, force_refresh
         )
         img = node_helpers.pillow(Image.open, image_path)
-        return _pil_to_tensor_mask_icc(img)
+        return _pil_to_tensor_mask_icc(img, resize, short_edge)
 
     @classmethod
-    def IS_CHANGED(cls, source, local_image, url, downloader="auto", force_refresh=False):
+    def IS_CHANGED(
+        cls, source, local_image, url, resize=False, short_edge=720, downloader="auto", force_refresh=False
+    ):
         if source == "url":
             return str(time.time()) if force_refresh else hashlib.sha256(url.encode("utf-8")).hexdigest()
         image_path = folder_paths.get_annotated_filepath(local_image)
@@ -525,19 +544,6 @@ class DreamKrateLoadLatent:
 
 
 class DreamKrateLoadVideo:
-    force_size_options = [
-        "Disabled",
-        "Custom Height",
-        "Custom Width",
-        "Custom",
-        "256x?",
-        "?x256",
-        "256x256",
-        "512x?",
-        "?x512",
-        "512x512",
-    ]
-
     @classmethod
     def INPUT_TYPES(cls):
         return {
@@ -546,9 +552,8 @@ class DreamKrateLoadVideo:
                 "local_video": (_input_files(VIDEO_EXTENSIONS, ["video"]), {"video_upload": True}),
                 "url": ("STRING", {"default": "", "multiline": False}),
                 "force_fps": ("INT", {"default": 0, "min": 0, "max": 240, "step": 1}),
-                "force_size": (cls.force_size_options, {"default": "Disabled"}),
-                "custom_width": ("INT", {"default": 512, "min": 0, "max": 8192, "step": 8}),
-                "custom_height": ("INT", {"default": 512, "min": 0, "max": 8192, "step": 8}),
+                "resize": ("BOOLEAN", {"default": False}),
+                "short_edge": ("INT", {"default": 720, "min": 1, "max": 16384, "step": 1}),
                 "frame_load_cap": ("INT", {"default": 0, "min": 0, "max": 1000000, "step": 1}),
                 "skip_first_frames": ("INT", {"default": 0, "min": 0, "max": 1000000, "step": 1}),
                 "select_every_nth": ("INT", {"default": 1, "min": 1, "max": 1000000, "step": 1}),
@@ -562,37 +567,14 @@ class DreamKrateLoadVideo:
     RETURN_NAMES = ("frames", "frame_count", "video_info")
     FUNCTION = "load_video"
 
-    def _target_dimensions(self, width: int, height: int, force_size: str, custom_width: int, custom_height: int) -> tuple[int, int]:
-        if width <= 0 or height <= 0:
-            raise ValueError("Video dimensions could not be read")
-
-        if force_size == "Disabled":
-            return width, height
-        if force_size == "Custom Width":
-            new_width = custom_width or width
-            return max(1, new_width), max(1, int(height * (new_width / width)))
-        if force_size == "Custom Height":
-            new_height = custom_height or height
-            return max(1, int(width * (new_height / height))), max(1, new_height)
-        if force_size == "Custom":
-            return max(1, custom_width or width), max(1, custom_height or height)
-
-        target_width, target_height = [int(part) if part != "?" else 0 for part in force_size.split("x")]
-        if target_width == 0:
-            new_height = target_height
-            return max(1, int(width * (new_height / height))), max(1, new_height)
-        new_width = target_width
-        return max(1, new_width), max(1, int(height * (new_width / width)))
-
     def load_video(
         self,
         source,
         local_video,
         url,
         force_fps,
-        force_size,
-        custom_width,
-        custom_height,
+        resize,
+        short_edge,
         frame_load_cap,
         skip_first_frames,
         select_every_nth,
@@ -613,8 +595,11 @@ class DreamKrateLoadVideo:
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        if width <= 0 or height <= 0:
+            cap.release()
+            raise ValueError("Video dimensions could not be read")
         duration = total_frames / fps if fps else 0
-        new_width, new_height = self._target_dimensions(width, height, force_size, custom_width, custom_height)
+        new_width, new_height = _short_edge_dimensions(width, height, short_edge) if resize else (width, height)
 
         auto_stride = 1
         if fps and force_fps > 0 and fps > force_fps:
@@ -637,8 +622,9 @@ class DreamKrateLoadVideo:
             if (source_index - skip_first_frames) % stride != 0:
                 continue
 
-            if force_size != "Disabled":
-                frame = cv2.resize(frame, (new_width, new_height), interpolation=cv2.INTER_AREA)
+            if resize and (new_width != width or new_height != height):
+                interpolation = cv2.INTER_AREA if short_edge < min(width, height) else cv2.INTER_CUBIC
+                frame = cv2.resize(frame, (new_width, new_height), interpolation=interpolation)
             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             frames.append(torch.from_numpy(frame).float() / 255.0)
             loaded_count += 1

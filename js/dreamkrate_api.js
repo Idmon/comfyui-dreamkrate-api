@@ -190,6 +190,41 @@ function installSourceVisibilityUi(nodeType) {
     };
 }
 
+function updateResizeVisibility(node) {
+    const resizeWidget = findWidgetByName(node, "resize");
+    if (!resizeWidget) {
+        return;
+    }
+    setWidgetVisible(node, findWidgetByName(node, "short_edge"), Boolean(resizeWidget.value));
+    refreshNodeSize(node);
+}
+
+function installResizeVisibilityUi(nodeType) {
+    const onNodeCreated = nodeType.prototype.onNodeCreated;
+    nodeType.prototype.onNodeCreated = function () {
+        const result = onNodeCreated?.apply(this, arguments);
+        const resizeWidget = findWidgetByName(this, "resize");
+        if (resizeWidget && !resizeWidget.__dreamkrateResizeCallbackWrapped) {
+            const originalCallback = resizeWidget.callback;
+            resizeWidget.callback = (...args) => {
+                const callbackResult = originalCallback?.apply(resizeWidget, args);
+                updateResizeVisibility(this);
+                return callbackResult;
+            };
+            resizeWidget.__dreamkrateResizeCallbackWrapped = true;
+        }
+        updateResizeVisibility(this);
+        return result;
+    };
+
+    const onConfigure = nodeType.prototype.configure;
+    nodeType.prototype.configure = function () {
+        const result = onConfigure?.apply(this, arguments);
+        updateResizeVisibility(this);
+        return result;
+    };
+}
+
 function getLoadImagePreviewState(node) {
     const source = findWidgetByName(node, "source")?.value;
     if (!source) {
@@ -850,6 +885,9 @@ app.registerExtension({
         }
         if (nodeData.name === "DreamKrateLoadImageICC") {
             installLoadImagePreviewUi(nodeType);
+        }
+        if (nodeData.name === "DreamKrateLoadImageICC" || nodeData.name === "DreamKrateLoadVideo") {
+            installResizeVisibilityUi(nodeType);
         }
         if (nodeData.name === "DreamKratePowerLoraLoader") {
             installLoraUi(nodeType, nodeData);
