@@ -190,32 +190,38 @@ function installSourceVisibilityUi(nodeType) {
     };
 }
 
-function updateResizeVisibility(node) {
+function updateAdvancedSettingsVisibility(node) {
     const resizeWidget = findWidgetByName(node, "resize");
     if (!resizeWidget) {
         return;
     }
     const resizeEnabled = Boolean(resizeWidget.value);
     const resizeMode = findWidgetByName(node, "resize_mode")?.value || "Resize";
+    setWidgetVisible(node, findWidgetByName(node, "resize_direction"), resizeEnabled);
     setWidgetVisible(node, findWidgetByName(node, "resize_mode"), resizeEnabled);
     setWidgetVisible(node, findWidgetByName(node, "short_edge"), resizeEnabled && resizeMode === "Resize");
-    setWidgetVisible(node, findWidgetByName(node, "resize_direction"), resizeEnabled && resizeMode === "Resize");
     setWidgetVisible(node, findWidgetByName(node, "total_pixels"), resizeEnabled && resizeMode === "Total pixels");
     setWidgetVisible(node, findWidgetByName(node, "megapixels"), resizeEnabled && resizeMode === "Megapixel");
+    const padMethod = findWidgetByName(node, "pad_method")?.value || "disabled";
+    const fitCanvas = ["pad", "pad_edge", "pad_edge_pixel", "crop", "pillarbox_blur"].includes(padMethod);
+    setWidgetVisible(node, findWidgetByName(node, "pad_aspect_ratio"), fitCanvas);
+    setWidgetVisible(node, findWidgetByName(node, "pad_position"), fitCanvas);
+    setWidgetVisible(node, findWidgetByName(node, "pad_color"), padMethod === "pad");
     refreshNodeSize(node);
 }
 
-function installResizeVisibilityUi(nodeType) {
+function installAdvancedSettingsUi(nodeType) {
     const onNodeCreated = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function () {
         const result = onNodeCreated?.apply(this, arguments);
         const resizeWidget = findWidgetByName(this, "resize");
         const resizeModeWidget = findWidgetByName(this, "resize_mode");
+        const padMethodWidget = findWidgetByName(this, "pad_method");
         if (resizeWidget && !resizeWidget.__dreamkrateResizeCallbackWrapped) {
             const originalCallback = resizeWidget.callback;
             resizeWidget.callback = (...args) => {
                 const callbackResult = originalCallback?.apply(resizeWidget, args);
-                updateResizeVisibility(this);
+                updateAdvancedSettingsVisibility(this);
                 return callbackResult;
             };
             resizeWidget.__dreamkrateResizeCallbackWrapped = true;
@@ -224,19 +230,51 @@ function installResizeVisibilityUi(nodeType) {
             const originalCallback = resizeModeWidget.callback;
             resizeModeWidget.callback = (...args) => {
                 const callbackResult = originalCallback?.apply(resizeModeWidget, args);
-                updateResizeVisibility(this);
+                updateAdvancedSettingsVisibility(this);
                 return callbackResult;
             };
             resizeModeWidget.__dreamkrateResizeModeCallbackWrapped = true;
         }
-        updateResizeVisibility(this);
+        if (padMethodWidget && !padMethodWidget.__dreamkratePadMethodCallbackWrapped) {
+            const originalCallback = padMethodWidget.callback;
+            padMethodWidget.callback = (...args) => {
+                const callbackResult = originalCallback?.apply(padMethodWidget, args);
+                updateAdvancedSettingsVisibility(this);
+                return callbackResult;
+            };
+            padMethodWidget.__dreamkratePadMethodCallbackWrapped = true;
+        }
+        updateAdvancedSettingsVisibility(this);
         return result;
     };
 
     const onConfigure = nodeType.prototype.configure;
     nodeType.prototype.configure = function () {
         const result = onConfigure?.apply(this, arguments);
-        updateResizeVisibility(this);
+        updateAdvancedSettingsVisibility(this);
+        return result;
+    };
+}
+
+function hideLegacyResizeWidgets(node) {
+    for (const widgetName of ["resize", "resize_direction", "resize_mode", "short_edge", "total_pixels", "megapixels"]) {
+        setWidgetVisible(node, findWidgetByName(node, widgetName), false);
+    }
+    refreshNodeSize(node);
+}
+
+function installCleanLoaderUi(nodeType) {
+    const onNodeCreated = nodeType.prototype.onNodeCreated;
+    nodeType.prototype.onNodeCreated = function () {
+        const result = onNodeCreated?.apply(this, arguments);
+        hideLegacyResizeWidgets(this);
+        return result;
+    };
+
+    const onConfigure = nodeType.prototype.configure;
+    nodeType.prototype.configure = function () {
+        const result = onConfigure?.apply(this, arguments);
+        hideLegacyResizeWidgets(this);
         return result;
     };
 }
@@ -902,8 +940,11 @@ app.registerExtension({
         if (nodeData.name === "DreamKrateLoadImageICC") {
             installLoadImagePreviewUi(nodeType);
         }
+        if (nodeData.name === "DreamKrateResizeSettings") {
+            installAdvancedSettingsUi(nodeType);
+        }
         if (nodeData.name === "DreamKrateLoadImageICC" || nodeData.name === "DreamKrateLoadVideo") {
-            installResizeVisibilityUi(nodeType);
+            installCleanLoaderUi(nodeType);
         }
         if (nodeData.name === "DreamKratePowerLoraLoader") {
             installLoraUi(nodeType, nodeData);

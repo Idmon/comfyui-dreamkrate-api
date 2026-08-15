@@ -55,7 +55,10 @@ SOURCE_CHOICES = ["local", "url"]
 RESIZE_MODE_CHOICES = ["Resize", "Total pixels", "Megapixel"]
 RESIZE_DIRECTION_CHOICES = ["Downscale only", "Upscale only", "Both"]
 UPSCALE_METHOD_CHOICES = ["lanczos", "nearest-exact", "bilinear", "area", "bicubic"]
-PAD_METHOD_CHOICES = ["pad", "pad_edge", "pad_edge_pixel", "crop", "pillarbox_blur", "total_pixels"]
+PAD_METHOD_CHOICES = ["disabled", "pad", "pad_edge", "pad_edge_pixel", "crop", "pillarbox_blur", "total_pixels"]
+PAD_ASPECT_RATIO_CHOICES = ["original", "1:1", "3:4", "4:3", "16:9", "9:16", "21:9"]
+PAD_POSITION_CHOICES = ["center", "top", "bottom", "left", "right"]
+CANVAS_FIT_METHODS = {"pad", "pad_edge", "pad_edge_pixel", "crop", "pillarbox_blur"}
 RESIZE_DEVICE_CHOICES = ["cpu", "gpu"]
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff", ".tif", ".avif"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}
@@ -284,6 +287,18 @@ def _snap_dimension(value: int, divisible_by: int) -> int:
     return max(divisible_by, math.floor(value / divisible_by + 0.5) * divisible_by)
 
 
+def _floor_dimension(value: int, divisible_by: int) -> int:
+    if divisible_by <= 1 or value < divisible_by:
+        return max(1, value)
+    return value - value % divisible_by
+
+
+def _ceil_dimension(value: int, divisible_by: int) -> int:
+    if divisible_by <= 1:
+        return max(1, value)
+    return max(divisible_by, math.ceil(value / divisible_by) * divisible_by)
+
+
 def _resize_target_dimensions(
     width: int,
     height: int,
@@ -297,35 +312,34 @@ def _resize_target_dimensions(
     if width <= 0 or height <= 0:
         raise ValueError("Media dimensions could not be read")
 
+    megapixel_limit = None
     if resize_mode == "Resize":
         target_short_edge = _snap_dimension(short_edge, divisible_by)
-        source_short_edge = min(width, height)
-        if resize_direction == "Downscale only" and target_short_edge >= source_short_edge:
-            return width, height
-        elif resize_direction == "Upscale only" and target_short_edge <= source_short_edge:
-            return width, height
-        else:
-            scale = target_short_edge / source_short_edge
-            new_width, new_height = round(width * scale), round(height * scale)
+        scale = target_short_edge / min(width, height)
     elif resize_mode == "Total pixels":
         scale = math.sqrt(total_pixels / (width * height))
-        new_width, new_height = round(width * scale), round(height * scale)
     elif resize_mode == "Megapixel":
-        max_pixels = megapixels * 1_000_000
-        if width * height <= max_pixels:
-            return width, height
-        scale = math.sqrt(max_pixels / (width * height))
-        scaled_width = width * scale
-        scaled_height = height * scale
+        megapixel_limit = megapixels * 1_000_000
+        scale = math.sqrt(megapixel_limit / (width * height))
+    else:
+        raise ValueError(f"Unknown resize mode: {resize_mode}")
+
+    if resize_direction == "Downscale only" and scale >= 1:
+        return width, height
+    if resize_direction == "Upscale only" and scale <= 1:
+        return width, height
+
+    scaled_width = width * scale
+    scaled_height = height * scale
+    if resize_mode == "Megapixel" and resize_direction == "Downscale only":
         if divisible_by > 1:
             return (
                 max(divisible_by, math.floor(scaled_width / divisible_by) * divisible_by),
                 max(divisible_by, math.floor(scaled_height / divisible_by) * divisible_by),
             )
         return max(1, math.floor(scaled_width)), max(1, math.floor(scaled_height))
-    else:
-        raise ValueError(f"Unknown resize mode: {resize_mode}")
 
+    new_width, new_height = round(scaled_width), round(scaled_height)
     return _snap_dimension(new_width, divisible_by), _snap_dimension(new_height, divisible_by)
 
 
@@ -350,16 +364,50 @@ def _parse_pad_color(value: str) -> tuple[float, float, float]:
     return tuple(channel / 255.0 for channel in channels)
 
 
+def _fit_target_dimensions(
+    width: int,
+    height: int,
+    aspect_ratio: str,
+    pad_method: str,
+    divisible_by: int,
+) -> tuple[int, int]:
+    target_width, target_height = width, height
+    if aspect_ratio != "original":
+        ratio_width, ratio_height = (int(value) for value in aspect_ratio.split(":"))
+        ratio = ratio_width / ratio_height
+        if pad_method == "crop":
+            if width / height > ratio:
+                target_width = math.floor(height * ratio)
+            else:
+                target_height = math.floor(width / ratio)
+        elif width / height > ratio:
+            target_height = math.ceil(width / ratio)
+        else:
+            target_width = math.ceil(height * ratio)
+
+    snap = _floor_dimension if pad_method == "crop" else _ceil_dimension
+    return snap(target_width, divisible_by), snap(target_height, divisible_by)
+
+
 def _resize_settings(settings: dict[str, Any] | None) -> dict[str, Any]:
-    if settings is None:
-        return {
-            "upscale_method": "lanczos",
-            "pad_method": "pad",
-            "pad_color": (0.0, 0.0, 0.0),
-            "divisible_by": 0,
-            "device": "cpu",
-        }
-    return settings
+    result = {
+        "resize": False,
+        "resize_direction": "Downscale only",
+        "resize_mode": "Resize",
+        "short_edge": 720,
+        "total_pixels": 1000000,
+        "megapixels": 1.0,
+        "upscale_method": "lanczos",
+        "pad_method": "disabled",
+        "pad_aspect_ratio": "original",
+        "pad_position": "center",
+        "pad_color": (0.0, 0.0, 0.0),
+        "divisible_by": 0,
+        "device": "cpu",
+    }
+    if settings is not None:
+        result.update(settings)
+    return result
 
 
 def _resize_compute_device(device: str, upscale_method: str) -> torch.device:
@@ -462,43 +510,62 @@ def _resize_media_tensor(
     target_width: int,
     target_height: int,
     settings: dict[str, Any],
+    content_width: int | None = None,
+    content_height: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     original_device = image.device
     source_height, source_width = image.shape[1], image.shape[2]
     method = settings["upscale_method"]
     pad_method = settings["pad_method"]
-    divisible_by = settings["divisible_by"]
     compute_device = _resize_compute_device(settings["device"], method)
     image = image.to(compute_device)
+    content_width = target_width if content_width is None else content_width
+    content_height = target_height if content_height is None else content_height
 
     placeholder_mask = mask is not None and mask.shape[-2:] == (64, 64) and (source_height, source_width) != (64, 64)
     working_mask = None if placeholder_mask or mask is None else mask.to(compute_device)
 
-    if divisible_by <= 1 or pad_method == "total_pixels":
+    if pad_method in {"disabled", "total_pixels"}:
         output = _upscale_image(image, target_width, target_height, method)
         output_mask = None if working_mask is None else _upscale_mask(working_mask, target_width, target_height, method)
     elif pad_method == "crop":
-        scale = max(target_width / source_width, target_height / source_height)
-        resized_width = max(target_width, round(source_width * scale))
-        resized_height = max(target_height, round(source_height * scale))
-        output = _upscale_image(image, resized_width, resized_height, method)
-        x = (resized_width - target_width) // 2
-        y = (resized_height - target_height) // 2
+        output = _upscale_image(image, content_width, content_height, method)
+        if settings["pad_position"] == "left":
+            x = 0
+        elif settings["pad_position"] == "right":
+            x = content_width - target_width
+        else:
+            x = (content_width - target_width) // 2
+        if settings["pad_position"] == "top":
+            y = 0
+        elif settings["pad_position"] == "bottom":
+            y = content_height - target_height
+        else:
+            y = (content_height - target_height) // 2
         output = output[:, y:y + target_height, x:x + target_width]
         if working_mask is None:
             output_mask = None
         else:
-            output_mask = _upscale_mask(working_mask, resized_width, resized_height, method)
+            output_mask = _upscale_mask(working_mask, content_width, content_height, method)
             output_mask = output_mask[:, y:y + target_height, x:x + target_width]
     else:
-        scale = min(target_width / source_width, target_height / source_height)
-        resized_width = max(1, min(target_width, round(source_width * scale)))
-        resized_height = max(1, min(target_height, round(source_height * scale)))
-        resized = _upscale_image(image, resized_width, resized_height, method)
-        left = (target_width - resized_width) // 2
-        right = target_width - resized_width - left
-        top = (target_height - resized_height) // 2
-        bottom = target_height - resized_height - top
+        resized = _upscale_image(image, content_width, content_height, method)
+        extra_width = target_width - content_width
+        extra_height = target_height - content_height
+        if settings["pad_position"] == "left":
+            left, right = 0, extra_width
+        elif settings["pad_position"] == "right":
+            left, right = extra_width, 0
+        else:
+            left = extra_width // 2
+            right = extra_width - left
+        if settings["pad_position"] == "top":
+            top, bottom = 0, extra_height
+        elif settings["pad_position"] == "bottom":
+            top, bottom = extra_height, 0
+        else:
+            top = extra_height // 2
+            bottom = extra_height - top
         if left or right or top or bottom:
             output = _pad_image(
                 resized, image, target_width, target_height, left, right, top, bottom,
@@ -509,13 +576,13 @@ def _resize_media_tensor(
         if working_mask is None:
             if left or right or top or bottom:
                 content_mask = torch.zeros(
-                    (image.shape[0], resized_height, resized_width), dtype=image.dtype, device=compute_device
+                    (image.shape[0], content_height, content_width), dtype=image.dtype, device=compute_device
                 )
                 output_mask = F.pad(content_mask, (left, right, top, bottom), value=1.0)
             else:
                 output_mask = None
         else:
-            content_mask = _upscale_mask(working_mask, resized_width, resized_height, method)
+            content_mask = _upscale_mask(working_mask, content_width, content_height, method)
             output_mask = F.pad(content_mask, (left, right, top, bottom), mode="replicate")
 
     if output_mask is None and placeholder_mask:
@@ -585,7 +652,8 @@ class DreamKrateResizeSettings:
         return {
             "required": {
                 "upscale_method": (UPSCALE_METHOD_CHOICES, {"default": "lanczos"}),
-                "pad_method": (PAD_METHOD_CHOICES, {"default": "pad"}),
+                "divisible_by": ("INT", {"default": 0, "min": 0, "max": 512, "step": 1}),
+                "pad_method": (PAD_METHOD_CHOICES, {"default": "disabled"}),
                 "pad_color": (
                     "STRING",
                     {
@@ -594,9 +662,24 @@ class DreamKrateResizeSettings:
                         "tooltip": "Hex (#RRGGBB or #RGB) or comma-separated RGB values.",
                     },
                 ),
-                "divisible_by": ("INT", {"default": 32, "min": 0, "max": 512, "step": 1}),
                 "device": (RESIZE_DEVICE_CHOICES, {"default": "cpu"}),
-            }
+            },
+            "optional": {
+                "pad_aspect_ratio": (
+                    PAD_ASPECT_RATIO_CHOICES,
+                    {"default": "original", "tooltip": "Canvas aspect ratio used by padding or crop."},
+                ),
+                "pad_position": (
+                    PAD_POSITION_CHOICES,
+                    {"default": "center", "tooltip": "Image alignment inside the padded or cropped canvas."},
+                ),
+                "resize": ("BOOLEAN", {"default": False}),
+                "resize_direction": (RESIZE_DIRECTION_CHOICES, {"default": "Downscale only"}),
+                "resize_mode": (RESIZE_MODE_CHOICES, {"default": "Resize"}),
+                "short_edge": ("INT", {"default": 720, "min": 1, "max": 16384, "step": 1}),
+                "total_pixels": ("INT", {"default": 1000000, "min": 1, "max": 1000000000, "step": 1}),
+                "megapixels": ("FLOAT", {"default": 1.0, "min": 0.001, "max": 1000.0, "step": 0.001}),
+            },
         }
 
     CATEGORY = f"{CATEGORY}/settings"
@@ -604,10 +687,33 @@ class DreamKrateResizeSettings:
     RETURN_NAMES = ("settings",)
     FUNCTION = "build"
 
-    def build(self, upscale_method, pad_method, pad_color, divisible_by, device):
+    def build(
+        self,
+        upscale_method,
+        pad_method,
+        pad_color,
+        divisible_by,
+        device,
+        pad_aspect_ratio="original",
+        pad_position="center",
+        resize=False,
+        resize_direction="Downscale only",
+        resize_mode="Resize",
+        short_edge=720,
+        total_pixels=1000000,
+        megapixels=1.0,
+    ):
         return ({
+            "resize": resize,
+            "resize_direction": resize_direction,
+            "resize_mode": resize_mode,
+            "short_edge": short_edge,
+            "total_pixels": total_pixels,
+            "megapixels": megapixels,
             "upscale_method": upscale_method,
             "pad_method": pad_method,
+            "pad_aspect_ratio": pad_aspect_ratio,
+            "pad_position": pad_position,
             "pad_color": _parse_pad_color(pad_color),
             "divisible_by": divisible_by,
             "device": device,
@@ -631,9 +737,9 @@ class DreamKrateLoadImageICC:
                 "local_image": (_input_files(IMAGE_EXTENSIONS, ["image"]), {"image_upload": True}),
                 "url": ("STRING", {"default": "", "multiline": False}),
                 "resize": ("BOOLEAN", {"default": False}),
+                "resize_direction": (RESIZE_DIRECTION_CHOICES, {"default": "Downscale only"}),
                 "resize_mode": (RESIZE_MODE_CHOICES, {"default": "Resize"}),
                 "short_edge": ("INT", {"default": 720, "min": 1, "max": 16384, "step": 1}),
-                "resize_direction": (RESIZE_DIRECTION_CHOICES, {"default": "Downscale only"}),
                 "total_pixels": ("INT", {"default": 1000000, "min": 1, "max": 1000000000, "step": 1}),
                 "megapixels": ("FLOAT", {"default": 1.0, "min": 0.001, "max": 1000.0, "step": 0.001}),
                 "downloader": (DOWNLOADER_CHOICES, {"default": "auto"}),
@@ -655,9 +761,9 @@ class DreamKrateLoadImageICC:
         local_image,
         url,
         resize=False,
+        resize_direction="Downscale only",
         resize_mode="Resize",
         short_edge=720,
-        resize_direction="Downscale only",
         total_pixels=1000000,
         megapixels=1.0,
         downloader="auto",
@@ -669,13 +775,31 @@ class DreamKrateLoadImageICC:
         )
         img = node_helpers.pillow(Image.open, image_path)
         image, mask, icc_profile = _pil_to_tensor_mask_icc(img)
-        if resize:
-            settings = _resize_settings(advanced_settings)
-            target_width, target_height = _resize_target_dimensions(
-                image.shape[2], image.shape[1], resize_mode, short_edge, resize_direction,
-                total_pixels, megapixels, settings["divisible_by"]
+        settings = _resize_settings(advanced_settings)
+        if advanced_settings is not None:
+            resize = settings["resize"]
+            resize_direction = settings["resize_direction"]
+            resize_mode = settings["resize_mode"]
+            short_edge = settings["short_edge"]
+            total_pixels = settings["total_pixels"]
+            megapixels = settings["megapixels"]
+        fit_canvas = settings["pad_method"] in CANVAS_FIT_METHODS
+        if resize or fit_canvas:
+            content_width, content_height = image.shape[2], image.shape[1]
+            if resize:
+                content_width, content_height = _resize_target_dimensions(
+                    content_width, content_height, resize_mode, short_edge, resize_direction,
+                    total_pixels, megapixels, settings["divisible_by"]
+                )
+            target_width, target_height = content_width, content_height
+            if fit_canvas:
+                target_width, target_height = _fit_target_dimensions(
+                    content_width, content_height, settings["pad_aspect_ratio"],
+                    settings["pad_method"], settings["divisible_by"]
+                )
+            image, mask = _resize_media_tensor(
+                image, mask, target_width, target_height, settings, content_width, content_height
             )
-            image, mask = _resize_media_tensor(image, mask, target_width, target_height, settings)
         return image, mask, icc_profile
 
     @classmethod
@@ -859,9 +983,9 @@ class DreamKrateLoadVideo:
                 "url": ("STRING", {"default": "", "multiline": False}),
                 "force_fps": ("INT", {"default": 0, "min": 0, "max": 240, "step": 1}),
                 "resize": ("BOOLEAN", {"default": False}),
+                "resize_direction": (RESIZE_DIRECTION_CHOICES, {"default": "Downscale only"}),
                 "resize_mode": (RESIZE_MODE_CHOICES, {"default": "Resize"}),
                 "short_edge": ("INT", {"default": 720, "min": 1, "max": 16384, "step": 1}),
-                "resize_direction": (RESIZE_DIRECTION_CHOICES, {"default": "Downscale only"}),
                 "total_pixels": ("INT", {"default": 1000000, "min": 1, "max": 1000000000, "step": 1}),
                 "megapixels": ("FLOAT", {"default": 1.0, "min": 0.001, "max": 1000.0, "step": 0.001}),
                 "frame_load_cap": ("INT", {"default": 0, "min": 0, "max": 1000000, "step": 1}),
@@ -887,9 +1011,9 @@ class DreamKrateLoadVideo:
         url,
         force_fps,
         resize,
+        resize_direction,
         resize_mode,
         short_edge,
-        resize_direction,
         total_pixels,
         megapixels,
         frame_load_cap,
@@ -918,13 +1042,28 @@ class DreamKrateLoadVideo:
             raise ValueError("Video dimensions could not be read")
         duration = total_frames / fps if fps else 0
         settings = _resize_settings(advanced_settings)
+        if advanced_settings is not None:
+            resize = settings["resize"]
+            resize_direction = settings["resize_direction"]
+            resize_mode = settings["resize_mode"]
+            short_edge = settings["short_edge"]
+            total_pixels = settings["total_pixels"]
+            megapixels = settings["megapixels"]
         if resize:
-            new_width, new_height = _resize_target_dimensions(
+            content_width, content_height = _resize_target_dimensions(
                 width, height, resize_mode, short_edge, resize_direction,
                 total_pixels, megapixels, settings["divisible_by"]
             )
         else:
-            new_width, new_height = width, height
+            content_width, content_height = width, height
+        fit_canvas = settings["pad_method"] in CANVAS_FIT_METHODS
+        if fit_canvas:
+            new_width, new_height = _fit_target_dimensions(
+                content_width, content_height, settings["pad_aspect_ratio"],
+                settings["pad_method"], settings["divisible_by"]
+            )
+        else:
+            new_width, new_height = content_width, content_height
 
         auto_stride = 1
         if fps and force_fps > 0 and fps > force_fps:
@@ -949,9 +1088,9 @@ class DreamKrateLoadVideo:
 
             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             frame_tensor = torch.from_numpy(frame).float().unsqueeze(0) / 255.0
-            if resize:
+            if resize or fit_canvas:
                 frame_tensor, _ = _resize_media_tensor(
-                    frame_tensor, None, new_width, new_height, settings
+                    frame_tensor, None, new_width, new_height, settings, content_width, content_height
                 )
             frames.append(frame_tensor[0])
             loaded_count += 1
@@ -1229,7 +1368,7 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "DreamKrateResizeSettings": "Resize Settings",
+    "DreamKrateResizeSettings": "Advanced Settings",
     "DreamKrateLoadImageICC": "Load Image (ICC, Local or URL)",
     "DreamKrateSaveImageICC": "Save Image (ICC)",
     "DreamKratePreviewImageICC": "Preview Image (ICC)",
