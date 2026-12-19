@@ -71,9 +71,7 @@ class DreamKrateReferenceLoader(io.ComfyNode):
             description="Load ordered stills. Connect images to Apply Reference Images or select one with Get Item From List (index 0 is first).",
             inputs=[
                 io.String.Input("references", default="[]", dynamic_prompts=False),
-                io.Autogrow.Input("settings", template=io.Autogrow.TemplatePrefix(
-                    ReferenceSettings.Input("settings", optional=True), prefix="settings", min=0, max=100,
-                ), optional=True),
+                ReferenceSettings.Input("settings", optional=True),
             ],
             outputs=[io.Image.Output("images", is_output_list=True)],
         )
@@ -90,8 +88,8 @@ class DreamKrateReferenceLoader(io.ComfyNode):
             for s in sources
         ]
         sizes = [_dimensions(path) for path in paths]
-        for key in sorted(settings or {}, key=lambda k: int(k.removeprefix("settings"))):
-            sizes = settings[key].target_sizes(sizes)
+        if settings is not None:
+            sizes = settings.target_sizes(sizes)
         images = [_load_still(path, size) for path, size in zip(paths, sizes, strict=True)]
         return io.NodeOutput(images, ui={"reference_sizes": sizes})
 

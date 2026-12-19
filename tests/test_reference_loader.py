@@ -49,7 +49,11 @@ class ReferenceTests(unittest.TestCase):
             Image.new("RGB", (365, 320), "blue").save(Path(root) / "b.png")
             sources = json.dumps(["b.png", {"enabled": False, "src": "missing.png"}, "a.png"])
             out = refs.DreamKrateReferenceLoader.execute(sources)
-            outputs = refs.DreamKrateReferenceLoader.define_schema().outputs
+            schema = refs.DreamKrateReferenceLoader.define_schema()
+            self.assertEqual([i.id for i in schema.inputs], ["references", "settings"])
+            self.assertTrue(schema.inputs[1].optional)
+            self.assertEqual(schema.inputs[1].get_io_type(), "DREAMKRATE_REFERENCE_SETTINGS")
+            outputs = schema.outputs
             self.assertEqual([o.id for o in outputs], ["images"])
             self.assertTrue(outputs[0].is_output_list)
             self.assertEqual(len(out.result), 1)
@@ -57,7 +61,7 @@ class ReferenceTests(unittest.TestCase):
             self.assertEqual(GetItemFromList.execute(out[0], [0])[0].shape, (1, 320, 365, 3))
             self.assertEqual(GetItemFromList.execute(out[0], [1])[0].shape, (1, 420, 333, 3))
             budget = refs.Ideogram46Budget(20480, {"split": "Equal"})
-            prepared = refs.DreamKrateReferenceLoader.execute(sources, {"settings0": budget})[0]
+            prepared = refs.DreamKrateReferenceLoader.execute(sources, settings=budget)[0]
             self.assertEqual(prepared[0].shape, (1, 320, 352, 3))
             self.assertEqual(prepared[1].shape, (1, 416, 320, 3))
             with self.assertRaises(ValueError):

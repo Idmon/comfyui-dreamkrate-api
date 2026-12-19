@@ -42,11 +42,11 @@ Connect **images** to **Apply Reference Images** with positive conditioning and 
 
 For separate connections, wire **images** to the built-in **Get Item From List** node under **Utilities**. Use index 0 for the first enabled image, 1 for the second, and so on. Duplicate the selector for each position you need. Indices follow the enabled order and must exist when the workflow runs.
 
-Without settings, original dimensions are preserved. Connect settings to the loader in processing order. Ideogram V4.6 uses a 32 px grid, up to 16,384 tokens per image and 20,480 total by default. **Lead priority** reserves 40% for the first image and shares the remainder equally. **Equal** splits across every enabled row. **Custom** uses relative shares for positions 1–5, with one share per additional image. Small sources release unused tokens. Grid rounding may leave tokens unused. These settings control resolution only.
+Each loader accepts one optional **settings** connection. Leave it disconnected to keep original dimensions. Use a separate loader for each model that needs different preprocessing. Older workflows keep the first connected settings node when opened. Ideogram V4.6 uses a 32 px grid, up to 16,384 tokens per image and 20,480 total by default. **Lead priority** reserves 40% for the first image and shares the remainder equally. **Equal** splits across every enabled row. **Custom** uses relative shares for positions 1–5, with one share per additional image. Small sources release unused tokens. Grid rounding may leave tokens unused. These settings control resolution only.
 
 ### API example
 
-Send `references` as a JSON-encoded string. Local names are relative to ComfyUI/input. Remote URLs use the pack's image cache. Omit the settings link for unprocessed images.
+Send `references` as a JSON-encoded string. Local names are relative to ComfyUI/input. Remote URLs use the pack's image cache. Omit the settings link for unprocessed images. For older API prompts, rename `settings.settings0` to `settings` and remove any additional settings links.
 
 ```json
 {
@@ -54,7 +54,7 @@ Send `references` as a JSON-encoded string. Local names are relative to ComfyUI/
     "class_type": "DreamKrateReferenceLoader",
     "inputs": {
       "references": "[\"lead.png\",\"https://example.com/guide.png\"]",
-      "settings.settings0": ["2", 0]
+      "settings": ["2", 0]
     }
   },
   "2": {

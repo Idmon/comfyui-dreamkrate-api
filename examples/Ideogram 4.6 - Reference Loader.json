@@ -93,20 +93,9 @@
       "inputs": [
         {
           "name": "settings",
-          "type": "COMFY_AUTOGROW_V3",
-          "link": null
-        },
-        {
-          "name": "settings.settings0",
           "shape": 7,
           "type": "DREAMKRATE_REFERENCE_SETTINGS",
           "link": 130
-        },
-        {
-          "name": "settings.settings1",
-          "shape": 7,
-          "type": "DREAMKRATE_REFERENCE_SETTINGS",
-          "link": null
         }
       ],
       "outputs": [
@@ -1202,7 +1191,7 @@
       211,
       0,
       210,
-      1,
+      0,
       "DREAMKRATE_REFERENCE_SETTINGS"
     ],
     [

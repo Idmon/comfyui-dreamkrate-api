@@ -231,6 +231,34 @@ function install(node) {
 
 app.registerExtension({
     name:"dreamkrate.ReferenceLoader",
+    beforeConfigureGraph(graph) {
+        // Preserve the first connected settings link from workflows with auto-growing inputs.
+        const removed = new Set();
+        for (const node of graph.nodes ?? []) {
+            if (node.type !== "DreamKrateReferenceLoader") continue;
+            const inputs = node.inputs ?? [];
+            const start = inputs.findIndex(i => i.name === "settings" && i.type === "COMFY_AUTOGROW_V3");
+            if (start < 0) continue;
+            const sockets = inputs.filter(i => i.name.startsWith("settings."));
+            const links = sockets.map(i => i.link).filter(id => id != null);
+            const first = links.shift() ?? null;
+            for (const id of links) removed.add(id);
+            inputs.splice(start, 1 + sockets.length, {
+                name: "settings", type: "DREAMKRATE_REFERENCE_SETTINGS", shape: 7, link: first
+            });
+            if (first == null) continue;
+            const link = graph.links.find(l => (l.id ?? l[0]) === first);
+            if (Array.isArray(link)) link[4] = start;
+            else if (link) link.target_slot = start;
+        }
+        if (!removed.size) return;
+        graph.links = graph.links.filter(l => !removed.has(l.id ?? l[0]));
+        for (const node of graph.nodes) {
+            for (const output of node.outputs ?? []) {
+                if (output.links) output.links = output.links.filter(id => !removed.has(id));
+            }
+        }
+    },
     beforeRegisterNodeDef(nodeType, data) {
         if (data.name === "DreamKrateLoadImageICC") {
             localFiles = [...data.input.required.local_image[0]];
