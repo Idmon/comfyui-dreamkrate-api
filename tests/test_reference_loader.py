@@ -23,6 +23,25 @@ refs = importlib.import_module(f"{pack.name}.reference_loader")
 
 
 class ReferenceTests(unittest.TestCase):
+    def test_empty_guides_keep_existing_conditioning(self):
+        loader = refs.DreamKrateReferenceLoader
+        positive = [[None, {"reference_latents": [1]}]]
+        budget = refs.Ideogram46Budget(20480, {"split": "Lead priority", "lead_percent": 40})
+        disabled = json.dumps([{"src": "missing.png", "enabled": False}])
+        for inputs in ({}, {"references": "[]"}, {"references": disabled}):
+            with self.subTest(inputs=inputs):
+                self.assertEqual(loader.fingerprint_inputs(**inputs), [])
+                out = loader.execute(settings=budget, **inputs)
+                self.assertEqual(out[0], [])
+                self.assertEqual(out.ui, {"reference_sizes": []})
+                result = refs.DreamKrateApplyReferenceImages.execute([positive], [None], out[0])
+                self.assertIs(result[0], positive)
+
+    def test_invalid_guides_still_fail(self):
+        for value in ("{}", "not JSON", '[""]', '[{"enabled":true}]'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                refs.DreamKrateReferenceLoader.execute(value)
+
     def test_budget(self):
         large = [(4096, 4096)] * 5
         lead = refs.Ideogram46Budget(20480, {"split": "Lead priority", "lead_percent": 40})

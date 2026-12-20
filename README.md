@@ -40,6 +40,8 @@ Open `examples/Ideogram 4.6 - Reference Loader.json`. Add multiple files, select
 
 Connect **images** to **Apply Reference Images** with positive conditioning and a VAE for a single sampling pass. This is a ComfyUI list of independent IMAGE tensors, so ordinary nodes run once for each item.
 
+Extra references are optional. Leave the loader empty or disable every row to keep the incoming conditioning, including any original edit image. API prompts can omit `references` or send `"references": "[]"`.
+
 For separate connections, wire **images** to the built-in **Get Item From List** node under **Utilities**. Use index 0 for the first enabled image, 1 for the second, and so on. Duplicate the selector for each position you need. Indices follow the enabled order and must exist when the workflow runs.
 
 Each loader accepts one optional **settings** connection. Leave it disconnected to keep original dimensions. Use a separate loader for each model that needs different preprocessing. Older workflows keep the first connected settings node when opened. Ideogram V4.6 uses a 32 px grid, up to 16,384 tokens per image and 20,480 total by default. **Lead priority** reserves 40% for the first image and shares the remainder equally. **Equal** splits across every enabled row. **Custom** uses relative shares for positions 1–5, with one share per additional image. Small sources release unused tokens. Grid rounding may leave tokens unused. These settings control resolution only.

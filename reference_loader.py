@@ -38,8 +38,6 @@ def _sources(references):
             if not folder_paths.is_within_directory(folder_paths.get_input_directory(), path) or not os.path.isfile(path):
                 raise ValueError(f"Reference {i} is missing from ComfyUI/input: {entry}")
             sources.append(path)
-    if not sources:
-        raise ValueError("Add or enable at least one reference image.")
     return sources
 
 
@@ -68,20 +66,20 @@ class DreamKrateReferenceLoader(io.ComfyNode):
             node_id="DreamKrateReferenceLoader",
             display_name="Reference Loader",
             category=f"{CATEGORY}/loaders",
-            description="Load ordered stills. Connect images to Apply Reference Images or select one with Get Item From List (index 0 is first).",
+            description="Load ordered stills. Leave the list empty or disable all rows to skip extra references with Apply Reference Images.",
             inputs=[
-                io.String.Input("references", default="[]", dynamic_prompts=False),
+                io.String.Input("references", default="[]", dynamic_prompts=False, optional=True),
                 ReferenceSettings.Input("settings", optional=True),
             ],
             outputs=[io.Image.Output("images", is_output_list=True)],
         )
 
     @classmethod
-    def fingerprint_inputs(cls, references, **kwargs):
+    def fingerprint_inputs(cls, references="[]", **kwargs):
         return [s if _is_url(s) else _file_sha256(s) for s in _sources(references)]
 
     @classmethod
-    def execute(cls, references, settings=None):
+    def execute(cls, references="[]", settings=None):
         sources = _sources(references)
         paths = [
             _download_cached(s, "images", ".png", IMAGE_EXTENSIONS, downloader="python")[0] if _is_url(s) else s
@@ -124,6 +122,8 @@ class Ideogram46Budget:
     split: dict
 
     def target_sizes(self, sizes):
+        if not sizes:
+            return []
         if len(sizes) * 64 > self.total:
             raise ValueError("Each reference needs at least 64 tokens. Increase the budget or disable some images.")
         grids = [(max(8, w // 32), max(8, h // 32)) for w, h in sizes]
@@ -181,7 +181,7 @@ class DreamKrateApplyReferenceImages(io.ComfyNode):
             node_id="DreamKrateApplyReferenceImages",
             display_name="Apply Reference Images",
             category=f"{CATEGORY}/conditioning",
-            description="Encode the full image list in order at its prepared resolutions for a single sampling pass.",
+            description="Append enabled references in order. An empty list keeps the original conditioning unchanged.",
             is_input_list=True,
             inputs=[io.Conditioning.Input("positive"), io.Vae.Input("vae"), io.Image.Input("images")],
             outputs=[io.Conditioning.Output("conditioning")],
@@ -191,5 +191,7 @@ class DreamKrateApplyReferenceImages(io.ComfyNode):
     def execute(cls, positive, vae, images):
         if len(positive) != 1 or len(vae) != 1:
             raise ValueError("Connect a single conditioning and VAE for the reference list.")
+        if not images:
+            return io.NodeOutput(positive[0])
         latents = [vae[0].encode(image[..., :3]) for image in images]
         return io.NodeOutput(node_helpers.conditioning_set_values(positive[0], {"reference_latents": latents}, append=True))
